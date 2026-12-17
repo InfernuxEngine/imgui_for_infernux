@@ -114,6 +114,7 @@
 #include <unordered_map>
 #include <vector>
 #include <algorithm>
+#include <stdexcept>
 #ifndef IM_MAX
 #define IM_MAX(A, B)    (((A) >= (B)) ? (A) : (B))
 #endif
@@ -270,18 +271,18 @@ struct ImGui_ImplVulkan_WindowRenderBuffers
 struct ImGui_ImplVulkan_AtlasOwners
 {
     ImGuiTextureAllocationLease::Retire Retire;
+    ImGuiVulkanTextureUpload Upload;
     std::unordered_map<VkDescriptorSet, std::weak_ptr<ImGuiTextureAllocationLease>> Sources;
 };
 
 struct ImGui_ImplVulkan_Texture
 {
-    VkDeviceMemory              Memory;
-    VkImage                     Image;
-    VkImageView                 ImageView;
-    VkDescriptorSet             DescriptorSet;
-    std::shared_ptr<ImGuiTextureAllocationLease>* Allocation;
-
-    ImGui_ImplVulkan_Texture() { memset((void*)this, 0, sizeof(*this)); }
+    VkDeviceMemory              Memory = VK_NULL_HANDLE;
+    VkImage                     Image = VK_NULL_HANDLE;
+    VkImageView                 ImageView = VK_NULL_HANDLE;
+    VkDescriptorSet             DescriptorSet = VK_NULL_HANDLE;
+    VkSampler                   OwnedSampler = VK_NULL_HANDLE;
+    std::shared_ptr<ImGuiTextureAllocationLease> Allocation;
 };
 
 // For multi-viewport support:
@@ -362,6 +363,14 @@ void ImGui_ImplVulkan_SetTextureRetirement(ImGuiTextureAllocationLease::Retire r
     if (!bd->AtlasOwners)
         bd->AtlasOwners = new ImGui_ImplVulkan_AtlasOwners();
     bd->AtlasOwners->Retire = std::move(retire);
+}
+
+void ImGui_ImplVulkan_SetTextureUpload(ImGuiVulkanTextureUpload upload)
+{
+    auto* bd = ImGui_ImplVulkan_GetBackendData();
+    if (!bd || !bd->AtlasOwners)
+        throw std::logic_error("ImGui texture upload requires its allocation retirement owner");
+    bd->AtlasOwners->Upload = std::move(upload);
 }
 
 std::shared_ptr<ImGuiTextureAllocationLease> ImGui_ImplVulkan_AcquireAtlasAllocation(VkDescriptorSet descriptor)
@@ -690,25 +699,29 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
     vkCmdSetScissor(command_buffer, 0, 1, &scissor);
 }
 
+static void ImGui_ImplVulkan_DeleteTextureData(ImGui_ImplVulkan_Texture* backend_tex)
+{
+    auto* bd = ImGui_ImplVulkan_GetBackendData();
+    auto* v = &bd->VulkanInitInfo;
+    if (backend_tex->Allocation)
+        backend_tex->Allocation.reset();
+    else {
+        if (backend_tex->DescriptorSet) ImGui_ImplVulkan_RemoveTexture(backend_tex->DescriptorSet);
+        if (backend_tex->ImageView) vkDestroyImageView(v->Device, backend_tex->ImageView, v->Allocator);
+        if (backend_tex->Image) vkDestroyImage(v->Device, backend_tex->Image, v->Allocator);
+        if (backend_tex->Memory) vkFreeMemory(v->Device, backend_tex->Memory, v->Allocator);
+        if (backend_tex->OwnedSampler) vkDestroySampler(v->Device, backend_tex->OwnedSampler, v->Allocator);
+    }
+    IM_DELETE(backend_tex);
+}
+
 static void ImGui_ImplVulkan_DestroyTexture(ImTextureData* tex)
 {
     if (ImGui_ImplVulkan_Texture* backend_tex = (ImGui_ImplVulkan_Texture*)tex->BackendUserData)
     {
         IM_ASSERT(backend_tex->DescriptorSet == (VkDescriptorSet)tex->TexID);
-        ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
-        ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
         ImGui_ImplVulkan_SetTextureLinearColor(backend_tex->DescriptorSet, false);
-        if (backend_tex->Allocation)
-            delete backend_tex->Allocation; // Final owner retires the allocation.
-        else {
-            // Standalone backend users that never install engine retirement
-            // retain Dear ImGui's established explicit synchronization contract.
-            ImGui_ImplVulkan_RemoveTexture(backend_tex->DescriptorSet);
-            vkDestroyImageView(v->Device, backend_tex->ImageView, v->Allocator);
-            vkDestroyImage(v->Device, backend_tex->Image, v->Allocator);
-            vkFreeMemory(v->Device, backend_tex->Memory, v->Allocator);
-        }
-        IM_DELETE(backend_tex);
+        ImGui_ImplVulkan_DeleteTextureData(backend_tex);
 
         // Clear identifiers and mark as destroyed (in order to allow e.g. calling InvalidateDeviceObjects while running)
         tex->SetTexID(ImTextureID_Invalid);
@@ -717,6 +730,22 @@ static void ImGui_ImplVulkan_DestroyTexture(ImTextureData* tex)
     tex->SetStatus(ImTextureStatus_Destroyed);
 }
 
+struct ImGui_ImplVulkan_TextureUploadResources
+{
+    VkDevice Device = VK_NULL_HANDLE;
+    const VkAllocationCallbacks* Allocator = nullptr;
+    VkBuffer Buffer = VK_NULL_HANDLE;
+    VkDeviceMemory Memory = VK_NULL_HANDLE;
+    void* Mapped = nullptr;
+    std::shared_ptr<ImGuiTextureAllocationLease> Atlas;
+    ~ImGui_ImplVulkan_TextureUploadResources()
+    {
+        if (Mapped) vkUnmapMemory(Device, Memory);
+        if (Buffer) vkDestroyBuffer(Device, Buffer, Allocator);
+        if (Memory) vkFreeMemory(Device, Memory, Allocator);
+    }
+};
+
 void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
 {
     if (tex->Status == ImTextureStatus_OK)
@@ -724,6 +753,14 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
     ImGui_ImplVulkan_Data* bd = ImGui_ImplVulkan_GetBackendData();
     ImGui_ImplVulkan_InitInfo* v = &bd->VulkanInitInfo;
     VkResult err;
+    const auto check_upload = [bd](VkResult result) {
+        check_vk_result(result);
+        if (result != VK_SUCCESS && bd->AtlasOwners && bd->AtlasOwners->Upload)
+            throw std::runtime_error("ImGui Vulkan texture allocation or upload failed");
+    };
+    std::unique_ptr<ImGui_ImplVulkan_Texture, decltype(&ImGui_ImplVulkan_DeleteTextureData)>
+        created(nullptr, ImGui_ImplVulkan_DeleteTextureData);
+    auto* backend_tex = (ImGui_ImplVulkan_Texture*)tex->BackendUserData;
 
     if (tex->Status == ImTextureStatus_WantCreate)
     {
@@ -731,7 +768,8 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
         //IMGUI_DEBUG_LOG("UpdateTexture #%03d: WantCreate %dx%d\n", tex->UniqueID, tex->Width, tex->Height);
         IM_ASSERT(tex->TexID == ImTextureID_Invalid && tex->BackendUserData == nullptr);
         IM_ASSERT(tex->Format == ImTextureFormat_RGBA32);
-        ImGui_ImplVulkan_Texture* backend_tex = IM_NEW(ImGui_ImplVulkan_Texture)();
+        created.reset(IM_NEW(ImGui_ImplVulkan_Texture)());
+        backend_tex = created.get();
 
         // Create the Image:
         {
@@ -750,7 +788,7 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             err = vkCreateImage(v->Device, &info, v->Allocator, &backend_tex->Image);
-            check_vk_result(err);
+            check_upload(err);
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(v->Device, backend_tex->Image, &req);
             VkMemoryAllocateInfo alloc_info = {};
@@ -758,9 +796,9 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             alloc_info.allocationSize = IM_MAX(v->MinAllocationSize, req.size);
             alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
             err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &backend_tex->Memory);
-            check_vk_result(err);
+            check_upload(err);
             err = vkBindImageMemory(v->Device, backend_tex->Image, backend_tex->Memory, 0);
-            check_vk_result(err);
+            check_upload(err);
         }
 
         // Create the Image View:
@@ -774,7 +812,7 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             info.subresourceRange.levelCount = 1;
             info.subresourceRange.layerCount = 1;
             err = vkCreateImageView(v->Device, &info, v->Allocator, &backend_tex->ImageView);
-            check_vk_result(err);
+            check_upload(err);
         }
 
         // Create the Descriptor Set
@@ -788,10 +826,14 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             info.minLod = -1000;
             info.maxLod = 1000;
             info.maxAnisotropy = 1.0f;
-            err = vkCreateSampler(v->Device, &info, v->Allocator, &sampler);
-            check_vk_result(err);
+            VkSampler owned_sampler = VK_NULL_HANDLE;
+            err = vkCreateSampler(v->Device, &info, v->Allocator, &owned_sampler);
+            check_upload(err);
+            backend_tex->OwnedSampler = sampler = owned_sampler;
         }
         backend_tex->DescriptorSet = ImGui_ImplVulkan_AddTexture(sampler, backend_tex->ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (bd->AtlasOwners && bd->AtlasOwners->Upload && !backend_tex->DescriptorSet)
+            throw std::runtime_error("ImGui Vulkan texture descriptor allocation failed");
         if (bd->AtlasOwners) {
             const auto device = v->Device;
             const auto allocator = v->Allocator;
@@ -808,22 +850,18 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
                     vkFreeMemory(device, memory, allocator);
                     vkDestroySampler(device, sampler, allocator);
                 });
-            backend_tex->Allocation = new std::shared_ptr<ImGuiTextureAllocationLease>(allocation);
+            backend_tex->Allocation = allocation;
             auto& sources = bd->AtlasOwners->Sources;
             for (auto it = sources.begin(); it != sources.end(); )
                 if (it->second.expired()) it = sources.erase(it); else ++it;
             sources[descriptor] = allocation;
         }
 
-        // Store identifiers
-        tex->SetTexID((ImTextureID)backend_tex->DescriptorSet);
-        tex->BackendUserData = backend_tex;
+        // Keep a new allocation private until its upload is accepted.
     }
 
     if (tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates)
     {
-        ImGui_ImplVulkan_Texture* backend_tex = (ImGui_ImplVulkan_Texture*)tex->BackendUserData;
-
         // Update full texture or selected blocks. We only ever write to textures regions which have never been used before!
         // This backend choose to use tex->UpdateRect but you can use tex->Updates[] to upload individual regions.
         // We could use the smaller rect on _WantCreate but using the full rect allows us to clear the texture.
@@ -833,9 +871,13 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
         const int upload_h = (tex->Status == ImTextureStatus_WantCreate) ? tex->Height : tex->UpdateRect.h;
 
         // Create the Upload Buffer:
-        VkDeviceMemory upload_buffer_memory;
-
-        VkBuffer upload_buffer;
+        auto upload = std::make_shared<ImGui_ImplVulkan_TextureUploadResources>();
+        upload->Device = v->Device;
+        upload->Allocator = v->Allocator;
+        if (backend_tex->Allocation)
+            upload->Atlas = backend_tex->Allocation;
+        VkDeviceMemory& upload_buffer_memory = upload->Memory;
+        VkBuffer& upload_buffer = upload->Buffer;
         VkDeviceSize upload_pitch = upload_w * tex->BytesPerPixel;
         VkDeviceSize upload_size = AlignBufferSize(upload_h * upload_pitch, bd->NonCoherentAtomSize);
         {
@@ -845,7 +887,7 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
             buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
             err = vkCreateBuffer(v->Device, &buffer_info, v->Allocator, &upload_buffer);
-            check_vk_result(err);
+            check_upload(err);
             VkMemoryRequirements req;
             vkGetBufferMemoryRequirements(v->Device, upload_buffer, &req);
             bd->BufferMemoryAlignment = (bd->BufferMemoryAlignment > req.alignment) ? bd->BufferMemoryAlignment : req.alignment;
@@ -854,16 +896,16 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             alloc_info.allocationSize = IM_MAX(v->MinAllocationSize, req.size);
             alloc_info.memoryTypeIndex = ImGui_ImplVulkan_MemoryType(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, req.memoryTypeBits);
             err = vkAllocateMemory(v->Device, &alloc_info, v->Allocator, &upload_buffer_memory);
-            check_vk_result(err);
+            check_upload(err);
             err = vkBindBufferMemory(v->Device, upload_buffer, upload_buffer_memory, 0);
-            check_vk_result(err);
+            check_upload(err);
         }
 
         // Upload to Buffer:
         {
-            char* map = nullptr;
-            err = vkMapMemory(v->Device, upload_buffer_memory, 0, upload_size, 0, (void**)(&map));
-            check_vk_result(err);
+            err = vkMapMemory(v->Device, upload_buffer_memory, 0, upload_size, 0, &upload->Mapped);
+            check_upload(err);
+            char* map = static_cast<char*>(upload->Mapped);
             for (int y = 0; y < upload_h; y++)
                 memcpy(map + upload_pitch * y, tex->GetPixelsAt(upload_x, upload_y + y), (size_t)upload_pitch);
             VkMappedMemoryRange range[1] = {};
@@ -871,23 +913,14 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             range[0].memory = upload_buffer_memory;
             range[0].size = upload_size;
             err = vkFlushMappedMemoryRanges(v->Device, 1, range);
-            check_vk_result(err);
+            check_upload(err);
             vkUnmapMemory(v->Device, upload_buffer_memory);
+            upload->Mapped = nullptr;
         }
 
-        // Start command buffer
-        {
-            err = vkResetCommandPool(v->Device, bd->TexCommandPool, 0);
-            check_vk_result(err);
-            VkCommandBufferBeginInfo begin_info = {};
-            begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-            begin_info.flags |= VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            err = vkBeginCommandBuffer(bd->TexCommandBuffer, &begin_info);
-            check_vk_result(err);
-        }
-
-        // Copy to Image:
-        {
+        const VkImage image = backend_tex->Image;
+        const bool create = tex->Status == ImTextureStatus_WantCreate;
+        const auto record = [=](VkCommandBuffer command) {
             VkBufferMemoryBarrier upload_barrier[1] = {};
             upload_barrier[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
             upload_barrier[0].srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
@@ -900,16 +933,19 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
 
             VkImageMemoryBarrier copy_barrier[1] = {};
             copy_barrier[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            // Several accepted glyph updates can precede the first reader.
+            // Cover both prior sampling and the previous upload's copy write.
+            copy_barrier[0].srcAccessMask = create ? 0 : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
             copy_barrier[0].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            copy_barrier[0].oldLayout = (tex->Status == ImTextureStatus_WantCreate) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            copy_barrier[0].oldLayout = create ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             copy_barrier[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             copy_barrier[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             copy_barrier[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            copy_barrier[0].image = backend_tex->Image;
+            copy_barrier[0].image = image;
             copy_barrier[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             copy_barrier[0].subresourceRange.levelCount = 1;
             copy_barrier[0].subresourceRange.layerCount = 1;
-            vkCmdPipelineBarrier(bd->TexCommandBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, upload_barrier, 1, copy_barrier);
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 1, upload_barrier, 1, copy_barrier);
 
             VkBufferImageCopy region = {};
             region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -919,7 +955,7 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             region.imageExtent.depth = 1;
             region.imageOffset.x = upload_x;
             region.imageOffset.y = upload_y;
-            vkCmdCopyBufferToImage(bd->TexCommandBuffer, upload_buffer, backend_tex->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            vkCmdCopyBufferToImage(command, upload_buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
             VkImageMemoryBarrier use_barrier[1] = {};
             use_barrier[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -929,30 +965,44 @@ void ImGui_ImplVulkan_UpdateTexture(ImTextureData* tex)
             use_barrier[0].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             use_barrier[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             use_barrier[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            use_barrier[0].image = backend_tex->Image;
+            use_barrier[0].image = image;
             use_barrier[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             use_barrier[0].subresourceRange.levelCount = 1;
             use_barrier[0].subresourceRange.layerCount = 1;
-            vkCmdPipelineBarrier(bd->TexCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, use_barrier);
-        }
+            vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, use_barrier);
+        };
 
-        // End command buffer
-        {
+        if (bd->AtlasOwners && bd->AtlasOwners->Upload) {
+            // The accepted submission owns both staging bytes and the atlas
+            // allocation. No ImTextureData/CPU pixel pointer escapes this call.
+            bd->AtlasOwners->Upload([record](void* command) { record(static_cast<VkCommandBuffer>(command)); },
+                                     upload, static_cast<uint64_t>(upload_size));
+        } else {
+            // Preserve the standalone backend's explicit synchronous contract.
+            err = vkResetCommandPool(v->Device, bd->TexCommandPool, 0);
+            check_upload(err);
+            VkCommandBufferBeginInfo begin_info = {};
+            begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            err = vkBeginCommandBuffer(bd->TexCommandBuffer, &begin_info);
+            check_upload(err);
+            record(bd->TexCommandBuffer);
             VkSubmitInfo end_info = {};
             end_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             end_info.commandBufferCount = 1;
             end_info.pCommandBuffers = &bd->TexCommandBuffer;
             err = vkEndCommandBuffer(bd->TexCommandBuffer);
-            check_vk_result(err);
+            check_upload(err);
             err = vkQueueSubmit(v->Queue, 1, &end_info, VK_NULL_HANDLE);
-            check_vk_result(err);
+            check_upload(err);
+            err = vkQueueWaitIdle(v->Queue);
+            check_upload(err);
         }
 
-        err = vkQueueWaitIdle(v->Queue); // FIXME-OPT: Suboptimal!
-        check_vk_result(err);
-        vkDestroyBuffer(v->Device, upload_buffer, v->Allocator);
-        vkFreeMemory(v->Device, upload_buffer_memory, v->Allocator);
-
+        if (created) {
+            tex->SetTexID((ImTextureID)backend_tex->DescriptorSet);
+            tex->BackendUserData = created.release();
+        }
         tex->SetStatus(ImTextureStatus_OK);
     }
 
