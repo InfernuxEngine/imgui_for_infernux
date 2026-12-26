@@ -2086,7 +2086,9 @@ static void ImGui_ImplVulkan_CreateWindow(ImGuiViewport* viewport)
     viewport->RendererUserData = vd;
 
     // Select Surface Format
-    ImGui_ImplVulkan_PipelineInfo* pipeline_info = &v->PipelineInfoForViewports;
+    // The chosen surface format belongs to this window and can disappear before the next one is created.
+    ImGui_ImplVulkan_PipelineInfo window_pipeline = v->PipelineInfoForViewports;
+    ImGui_ImplVulkan_PipelineInfo* pipeline_info = &window_pipeline;
     ImVector<VkFormat> requestSurfaceImageFormats;
 #ifdef IMGUI_IMPL_VULKAN_HAS_DYNAMIC_RENDERING
     for (uint32_t n = 0; n < pipeline_info->PipelineRenderingCreateInfo.colorAttachmentCount; n++)
@@ -2126,7 +2128,7 @@ static void ImGui_ImplVulkan_CreateWindow(ImGuiViewport* viewport)
             pipeline_info->RenderPass = wd->RenderPass;
         }
 #endif
-        bd->PipelineForViewports = ImGui_ImplVulkan_CreatePipeline(v->Device, v->Allocator, VK_NULL_HANDLE, &v->PipelineInfoForViewports);
+        bd->PipelineForViewports = ImGui_ImplVulkan_CreatePipeline(v->Device, v->Allocator, VK_NULL_HANDLE, pipeline_info);
     }
 }
 
@@ -2219,7 +2221,7 @@ static void ImGui_ImplVulkan_RenderWindow(ImGuiViewport* viewport, void*)
             VkImageMemoryBarrier barrier = {};
             barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
             barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            barrier.oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; // The secondary viewport clears or discards the entire image.
             barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             barrier.image = fd->Backbuffer;
             barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
